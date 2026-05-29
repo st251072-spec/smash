@@ -430,12 +430,21 @@
             <p class="menu-subtitle">連続コンボで対戦相手をステージ外へぶっ飛ばせ！</p>
             
             <div class="setup-grid">
-                <!-- モードセレクト -->
+                <!-- モードセレクト ＆ CPU難易度 -->
                 <div class="setup-card">
                     <h3>GAME MODE</h3>
                     <button class="option-btn selected" id="mode-vs-btn" onclick="selectMode('vs')">VS CPU</button>
                     <button class="option-btn" id="mode-tr-btn" onclick="selectMode('training')">TRAINING</button>
                     <button class="option-btn" id="mode-online-btn" onclick="selectMode('online')">ONLINE VS</button>
+                    
+                    <div id="cpu-difficulty-section" style="margin-top: 15px; width: 100%;">
+                        <h3 style="border:none; margin: 0 0 5px 0; font-size: 0.8rem; text-align: center; color: #94a3b8;">CPU DIFFICULTY</h3>
+                        <div style="display: flex; gap: 5px;">
+                            <button class="option-btn" id="diff-easy-btn" style="padding: 6px;" onclick="selectCpuDifficulty('easy')">EASY</button>
+                            <button class="option-btn selected" id="diff-normal-btn" style="padding: 6px;" onclick="selectCpuDifficulty('normal')">NORMAL</button>
+                            <button class="option-btn" id="diff-hard-btn" style="padding: 6px;" onclick="selectCpuDifficulty('hard')">HARD</button>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- P1 / P2 カラーセレクト -->
@@ -513,18 +522,19 @@
     </div>
 
     <div class="controls-hint">
-        MOVE: A/D | JUMP: W | GUARD: S | ATTACK: Z, Y, U, I | SPECIAL: X | PAUSE: ESC | RESET: R (TRAINING ONLY)
+        MOVE: A/D | JUMP: W | GUARD: S | ATTACK: J, Y, U, I | SPECIAL: L | PAUSE: ESC | RESET: R (TRAINING ONLY)
     </div>
 
     <!-- Firebase SDK Modules via CDN -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         // Firebase Initializer Helper
         let db, auth;
         let firebaseReady = false;
+        let currentUser = null;
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
 
         // Firebase Setup Block
@@ -536,10 +546,25 @@
                     auth = getAuth(app);
                     db = getFirestore(app);
 
-                    // Auth first (Rule 3)
-                    await signInAnonymously(auth);
-                    firebaseReady = true;
-                    document.getElementById('connection-state').textContent = "Connected to matchmaking server. Ready!";
+                    // Setup Auth Listener (Rule 3)
+                    onAuthStateChanged(auth, (user) => {
+                        if (user) {
+                            currentUser = user;
+                            firebaseReady = true;
+                            document.getElementById('connection-state').textContent = "Connected to matchmaking server. Ready!";
+                        } else {
+                            currentUser = null;
+                            firebaseReady = false;
+                            document.getElementById('connection-state').textContent = "Connecting to matchmaking server...";
+                        }
+                    });
+
+                    // Sign In - Check priority of __initial_auth_token
+                    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                        await signInWithCustomToken(auth, __initial_auth_token);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
                 } else {
                     document.getElementById('connection-state').textContent = "Multiplayer configuration missing. Local play only.";
                 }
@@ -590,6 +615,7 @@
 
         // Selected States
         let selectedMode = 'vs'; // 'vs', 'training', or 'online'
+        let selectedCpuDifficulty = 'normal'; // 'easy', 'normal', 'hard'
         let selectedP1Color = P1_COLORS[0];
         let selectedP2Color = P2_COLORS[0];
         let selectedStage = 'flat';
@@ -649,6 +675,11 @@
                 this.comboCount = 0;
                 this.comboTimer = 0;
                 this.comboTexts = [];
+
+                // 崖捕まりシステム（Ledge Grabbing）用
+                this.isLedgeHanging = false;
+                this.ledgeCooldown = 0;
+                this.ledgeGrabTimer = 0;
             }
 
             resetPosition() {
@@ -666,9 +697,53 @@
                 this.isShielding = false;
                 this.shield = 100;
                 this.shieldBreakTimer = 0;
+                this.isLedgeHanging = false;
+                this.ledgeCooldown = 0;
+                this.ledgeGrabTimer = 0;
+            }
+
+            // 崖登り（崖上がり復帰アクション）
+            climbUp() {
+                this.vy = -10;
+                this.vx = (this.x < stage.main.x + stage.main.w / 2) ? 4 : -4;
+                this.isLedgeHanging = false;
+                this.ledgeCooldown = 40; // 崖上がり後、即座に崖捕まりしないようディレイ
             }
 
             update() {
+                // 崖捕まりクールダウンのデクリメント
+                if (this.ledgeCooldown > 0) this.ledgeCooldown--;
+
+                // 崖捕まり中の処理
+                if (this.isLedgeHanging) {
+                    this.vx = 0;
+                    this.vy = 0;
+                    this.jumpCount = 0;
+
+                    if (this.isCPU) {
+                        this.ledgeGrabTimer = (this.ledgeGrabTimer || 0) + 1;
+                        if (this.ledgeGrabTimer > 35) { // 一定時間ぶら下がってから復帰
+                            this.climbUp();
+                            this.ledgeGrabTimer = 0;
+                        }
+                    } else {
+                        // 崖登り判定: Wキー（または↑）か、ステージ中央方向の移動キーが押されたとき
+                        const towardStage = (this.x < stage.main.x + stage.main.w / 2) 
+                            ? (keys['KeyD'] || keys['ArrowRight']) 
+                            : (keys['KeyA'] || keys['ArrowLeft']);
+                        
+                        if (keys['KeyW'] || keys['ArrowUp'] || towardStage) {
+                            this.climbUp();
+                        }
+                        // 崖離れ判定: Sキー（または↓）が押されたとき
+                        if (keys['KeyS'] || keys['ArrowDown']) {
+                            this.isLedgeHanging = false;
+                            this.ledgeCooldown = 50; // 再捕まり防止
+                        }
+                    }
+                    return; // 物理演算をスキップ
+                }
+
                 this.vy += GRAVITY;
                 const currentFriction = (this.isShielding || this.shieldBreakTimer > 0) ? 0.7 : FRICTION;
                 this.vx *= currentFriction;
@@ -748,7 +823,41 @@
                     }
                 }
 
-                // Blast Zone
+                // ★アップデート: 崖ハング判定の吸い込み範囲（検知距離）を25→48に大幅拡大して捕まりやすく
+                if (this.vy > 0 && this.ledgeCooldown === 0 && this.shieldBreakTimer === 0) {
+                    const leftLedgeX = stage.main.x;
+                    const rightLedgeX = stage.main.x + stage.main.w;
+                    const ledgeY = stage.main.y;
+                    const grabThreshold = 48; // オート吸い込み検知を48pxに拡大
+
+                    // 左端の崖
+                    const distToLeftLedge = Math.hypot((this.x + this.width / 2) - leftLedgeX, this.y - ledgeY);
+                    if (distToLeftLedge < grabThreshold) {
+                        this.x = leftLedgeX - this.width + 5;
+                        this.y = ledgeY - 10;
+                        this.isLedgeHanging = true;
+                        this.facing = 1;
+                        this.vx = 0;
+                        this.vy = 0;
+                        this.jumpCount = 0;
+                        return;
+                    }
+
+                    // 右端の崖
+                    const distToRightLedge = Math.hypot((this.x + this.width / 2) - rightLedgeX, this.y - ledgeY);
+                    if (distToRightLedge < grabThreshold) {
+                        this.x = rightLedgeX - 5;
+                        this.y = ledgeY - 10;
+                        this.isLedgeHanging = true;
+                        this.facing = -1;
+                        this.vx = 0;
+                        this.vy = 0;
+                        this.jumpCount = 0;
+                        return;
+                    }
+                }
+
+                // Blast Zone (撃墜判定)
                 const blastZoneOffset = 300; 
                 if (this.x < -blastZoneOffset || this.x > canvas.width + blastZoneOffset || 
                     this.y < -blastZoneOffset || this.y > canvas.height + blastZoneOffset) {
@@ -797,8 +906,9 @@
                 }
             }
 
+            // 難易度調整パラメータに対応したAI
             updateAI() {
-                const target = p1;
+                const target = p1; // プレイヤー
                 const distX = target.x - this.x;
                 const distY = target.y - this.y;
                 const absDistX = Math.abs(distX);
@@ -807,6 +917,7 @@
 
                 if (this.shieldBreakTimer > 0) return;
 
+                // 1. 復帰判定 (最優先)
                 const isOffPlatform = (this.x + this.width/2 < stage.main.x || this.x + this.width/2 > stage.main.x + stage.main.w);
                 const isBelowStage = (this.y > stage.main.y);
 
@@ -821,17 +932,36 @@
                     return;
                 }
 
+                // 難易度レベル別の反応調整
+                let aiSpeed = 0.8;
+                let aiGuardChance = 0.35;
+                let aiAggression = 0.4;
+                let aiJumpChase = 0.15;
+
+                if (selectedCpuDifficulty === 'easy') {
+                    aiSpeed = 0.5;
+                    aiGuardChance = 0.05;
+                    aiAggression = 0.15;
+                    aiJumpChase = 0.04;
+                } else if (selectedCpuDifficulty === 'hard') {
+                    aiSpeed = 1.25;
+                    aiGuardChance = 0.75;
+                    aiAggression = 0.7;
+                    aiJumpChase = 0.3;
+                }
+
+                // 2. 状況の評価と「AIステート」の決定
                 const targetIsOffStage = (target.x < stage.main.x - 20 || target.x > stage.main.x + stage.main.w + 20);
                 let aiState = 'neutral';
                 
                 if (targetIsOffStage) {
-                    aiState = 'edge_guard';
+                    aiState = 'edge_guard'; // 復帰阻止
                 } else if (target.isAttacking && absDistX < 110) {
-                    aiState = 'evade_or_guard';
+                    aiState = 'evade_or_guard'; // 防御
                 } else if (this.percent > 110 && target.percent < 60) {
-                    aiState = 'defensive'; 
+                    aiState = 'defensive'; // 引き行動
                 } else {
-                    aiState = 'aggressive';
+                    aiState = 'aggressive'; // 攻撃
                 }
                 
                 const leftEdge = stage.main.x;
@@ -844,12 +974,11 @@
                         const distToEdge = myEdge - this.x;
                         
                         if (Math.abs(distToEdge) > 20) {
-                            this.vx += distToEdge > 0 ? 0.7 : -0.7;
+                            this.vx += distToEdge > 0 ? (aiSpeed * 0.8) : -(aiSpeed * 0.8);
                             this.facing = distToEdge > 0 ? 1 : -1;
                         } else {
                             this.vx *= 0.5;
                             this.facing = target.x > this.x ? 1 : -1;
-                            
                             if (absDistX < 110 && absDistY < 60 && this.attackCooldown === 0) {
                                 this.attack('special');
                             }
@@ -858,16 +987,16 @@
                         break;
 
                     case 'evade_or_guard':
-                        if (this.shield > 40 && Math.random() < 0.6) {
+                        if (this.shield > 40 && Math.random() < aiGuardChance) {
                             this.isShielding = true;
                             this.vx *= 0.5; 
                         } else {
                             this.isShielding = false;
                             if (distToMyEdge < 60 && this.jumpCount < 2) {
                                 this.jump();
-                                this.vx += (distX > 0) ? 1.5 : -1.5; 
+                                this.vx += (distX > 0) ? (aiSpeed * 1.5) : -(aiSpeed * 1.5); 
                             } else {
-                                this.vx += (distX > 0) ? -1.5 : 1.5; 
+                                this.vx += (distX > 0) ? -(aiSpeed * 1.5) : (aiSpeed * 1.5); 
                                 this.facing = (distX > 0) ? 1 : -1;
                             }
                         }
@@ -878,14 +1007,14 @@
                         if (distToMyEdge < 50 && absDistX < 150) {
                             if (this.jumpCount < 2) {
                                 this.jump();
-                                this.vx += (distX > 0) ? 1.5 : -1.5;
+                                this.vx += (distX > 0) ? (aiSpeed * 1.5) : -(aiSpeed * 1.5);
                             }
                         } else {
                             if (absDistX < 140) {
-                                this.vx += (distX > 0) ? -0.8 : 0.8;
+                                this.vx += (distX > 0) ? -aiSpeed : aiSpeed;
                                 this.facing = (distX > 0) ? 1 : -1;
                             } else if (absDistX > 200) {
-                                this.vx += (distX > 0) ? 0.7 : -0.7;
+                                this.vx += (distX > 0) ? (aiSpeed * 0.85) : -(aiSpeed * 0.85);
                                 this.facing = (distX > 0) ? 1 : -1;
                             } else {
                                 this.facing = (distX > 0) ? 1 : -1;
@@ -900,7 +1029,7 @@
                     case 'aggressive':
                     default:
                         this.isShielding = false;
-                        if (distY < -40 && absDistX < 80 && this.jumpCount < 2 && Math.random() < 0.15) {
+                        if (distY < -40 && absDistX < 80 && this.jumpCount < 2 && Math.random() < aiJumpChase) {
                             this.jump();
                         }
 
@@ -908,14 +1037,14 @@
 
                         if (target.attackCooldown > 0) {
                             if (absDistX > 40) {
-                                this.vx += distX > 0 ? 1.2 : -1.2;
+                                this.vx += distX > 0 ? (aiSpeed * 1.3) : -(aiSpeed * 1.3);
                             }
                         } else {
                             if (absDistX > optimalDist + 20) {
-                                this.vx += distX > 0 ? 0.9 : -0.9;
+                                this.vx += distX > 0 ? aiSpeed : -aiSpeed;
                             } else if (absDistX < optimalDist - 10) {
                                 if (distToMyEdge > 40) {
-                                    this.vx += distX > 0 ? -0.8 : 0.8;
+                                    this.vx += distX > 0 ? -(aiSpeed * 0.9) : (aiSpeed * 0.9);
                                 }
                             } else {
                                 this.vx *= 0.7;
@@ -930,10 +1059,12 @@
                                 this.vx += this.facing * 1.5; 
                             } else {
                                 if (absDistX < 70) {
-                                    this.attack('normal');
-                                } else if (Math.random() < 0.4) {
-                                    this.attack('special');
-                                    this.vx += this.facing * 2.5; 
+                                    if (Math.random() < aiAggression) this.attack('normal');
+                                } else {
+                                    if (Math.random() < (aiAggression * 0.8)) {
+                                        this.attack('special');
+                                        this.vx += this.facing * 2.5; 
+                                    }
                                 }
                             }
                         }
@@ -951,7 +1082,7 @@
             }
 
             jump() {
-                if (this.shieldBreakTimer > 0 || this.isShielding) return; 
+                if (this.shieldBreakTimer > 0 || this.isShielding || this.isLedgeHanging) return; 
                 if (this.jumpCount < 2) {
                     this.vy = -12;
                     this.jumpCount++;
@@ -960,7 +1091,7 @@
             }
 
             attack(type) {
-                if (this.attackCooldown > 0 || this.shieldBreakTimer > 0 || this.isShielding) return; 
+                if (this.attackCooldown > 0 || this.shieldBreakTimer > 0 || this.isShielding || this.isLedgeHanging) return; 
                 
                 this.isAttacking = true;
                 this.attackType = type;
@@ -986,16 +1117,16 @@
                     boxX + range > opponent.x &&
                     verticalOverlap) {
                     
-                    // ON-LINE HIT REGISTER
-                    // オンライン戦の場合、自分が攻撃した結果を相手に Firestore 経由のイベントとして通知し、相手側クライアントで自爆（被弾処理）させます
+                    // ON-LINE HIT REGISTER (Rule 3 Guarded)
                     if (isOnlineMode) {
+                        if (!currentUser) return;
                         const calculatedKbX = this.facing * ( (opponent.percent / 15) + knockbackBase );
                         const calculatedKbY = type === 'normal' ? -2.5 : -( (opponent.percent / 10) + knockbackBase ) / 3;
                         
                         const hitId = crypto.randomUUID();
                         const isOpponentShielding = opponent.isShielding;
 
-                        // 自分のドキュメントに「ヒット確定情報」を書き込む（相手がそれを購読して被弾を処理）
+                        // Use strict collection path (Rule 1)
                         const docId = myPlayerNum === 1 ? `${currentRoomId}_p1` : `${currentRoomId}_p2`;
                         const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'player_states', docId);
                         
@@ -1010,7 +1141,6 @@
                             }
                         }).catch(e => console.error("Hit transmit failed:", e));
 
-                        // 攻撃側のローカルシールド反発処理
                         if (isOpponentShielding) {
                             this.vx = -this.facing * 4;
                         }
@@ -1079,6 +1209,8 @@
                 this.isShielding = false;
                 this.shield = 100;
                 this.shieldBreakTimer = 0;
+                this.isLedgeHanging = false;
+                this.ledgeCooldown = 0;
 
                 this.comboCount = 0;
                 this.comboTimer = 0;
@@ -1126,7 +1258,12 @@
                 // Eyes
                 ctx.fillStyle = (this.shieldBreakTimer > 0) ? '#000000' : '#fff'; 
                 ctx.shadowBlur = 0;
-                const eyeX = this.facing === 1 ? this.x + 20 : this.x + 5;
+                // 崖にぶら下がっているときの視線の方向を最適化
+                let lookDirection = this.facing;
+                if (this.isLedgeHanging) {
+                    lookDirection = (this.x < stage.main.x + stage.main.w / 2) ? 1 : -1;
+                }
+                const eyeX = lookDirection === 1 ? this.x + 20 : this.x + 5;
                 ctx.fillRect(eyeX, this.y + 10, 5, 5);
 
                 // Shield
@@ -1314,8 +1451,8 @@
             });
         }
 
-        // Mode and Stage Selections
-        window.selectMode = function(mode) {
+        // Mode Selection
+        function selectMode(mode) {
             selectedMode = mode;
             
             // Highlight selected button
@@ -1323,16 +1460,31 @@
             document.getElementById('mode-tr-btn').classList.toggle('selected', mode === 'training');
             document.getElementById('mode-online-btn').classList.toggle('selected', mode === 'online');
 
+            // オンライン選択時はCPU難易度を非表示にする
+            const diffSection = document.getElementById('cpu-difficulty-section');
             if (mode === 'online') {
+                diffSection.style.opacity = '0.3';
+                diffSection.style.pointerEvents = 'none';
                 mainPlayBtn.classList.add('hidden');
                 lobbyConnectBtn.classList.remove('hidden');
             } else {
+                diffSection.style.opacity = '1';
+                diffSection.style.pointerEvents = 'auto';
                 mainPlayBtn.classList.remove('hidden');
                 lobbyConnectBtn.classList.add('hidden');
             }
-        };
+        }
 
-        window.selectStage = function(stg) {
+        // CPU難易度の切り替え処理
+        function selectCpuDifficulty(difficulty) {
+            selectedCpuDifficulty = difficulty;
+            document.getElementById('diff-easy-btn').classList.toggle('selected', difficulty === 'easy');
+            document.getElementById('diff-normal-btn').classList.toggle('selected', difficulty === 'normal');
+            document.getElementById('diff-hard-btn').classList.toggle('selected', difficulty === 'hard');
+        }
+
+        // Stage Selection
+        function selectStage(stg) {
             selectedStage = stg;
             document.getElementById('stage-flat-btn').classList.toggle('selected', stg === 'flat');
             document.getElementById('stage-arena-btn').classList.toggle('selected', stg === 'arena');
@@ -1347,11 +1499,11 @@
             }
 
             if (isOnlineMode && isHost) updateOnlineSettings();
-        };
+        }
 
         // --- ONLINE MULTIPLAYER LOGIC ---
-        window.openOnlineLobby = function() {
-            if (!firebaseReady) {
+        function openOnlineLobby() {
+            if (!firebaseReady || !currentUser) {
                 alert("対戦サーバーに接続されていません。ローカル対戦のみプレイ可能です。");
                 return;
             }
@@ -1359,18 +1511,18 @@
             onlineLobbyScreen.classList.remove('hidden');
             isOnlineMode = true;
             isHost = false;
-        };
+        }
 
-        window.backToMainMenuFromLobby = function() {
+        function backToMainMenuFromLobby() {
             onlineLobbyScreen.classList.add('hidden');
             menuScreen.classList.remove('hidden');
             cleanupOnlineListeners();
             isOnlineMode = false;
-        };
+        }
 
-        // Host: Create Room Code
-        window.hostCreateRoom = async function() {
-            if (!firebaseReady) return;
+        // Host: Create Room Code (Rule 3 Authenticated Guard applied)
+        async function hostCreateRoom() {
+            if (!firebaseReady || !currentUser) return;
             const code = Math.floor(1000 + Math.random() * 9000).toString(); // Generate 4-digit numeric code
             isHost = true;
             myPlayerNum = 1;
@@ -1381,7 +1533,7 @@
                 const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
                 await setDoc(roomDocRef, {
                     roomId: code,
-                    hostId: auth.currentUser.uid,
+                    hostId: currentUser.uid,
                     guestId: null,
                     status: "waiting", // "waiting", "playing", "closed"
                     stage: selectedStage,
@@ -1400,10 +1552,11 @@
                 console.error("Room creation error:", err);
                 alert("部屋の作成に失敗しました。");
             }
-        };
+        }
 
-        // Guest: Join existing room
-        window.guestJoinRoom = async function() {
+        // Guest: Join existing room (Rule 3 Authenticated Guard applied)
+        async function guestJoinRoom() {
+            if (!firebaseReady || !currentUser) return;
             const code = joinCodeInput.value.trim();
             if (code.length !== 4) {
                 alert("4桁のコードを入力してください。");
@@ -1430,7 +1583,7 @@
 
                 // Update Room with Guest Info
                 await updateDoc(roomDocRef, {
-                    guestId: auth.currentUser.uid
+                    guestId: currentUser.uid
                 });
 
                 document.getElementById('connection-state').textContent = "Joined room successfully! Waiting for Host to start...";
@@ -1439,10 +1592,10 @@
                 console.error("Join room error:", err);
                 alert("部屋への合流に失敗しました。");
             }
-        };
+        }
 
         // Clipboard Copy for Room Code
-        window.copyRoomCode = function() {
+        function copyRoomCode() {
             const code = generatedCodeEl.textContent;
             if (code === "----" || !code) return;
             
@@ -1455,7 +1608,27 @@
             document.body.removeChild(dummyInput);
 
             alert("ルームコードをコピーしました！合流する友達に送信してください。");
-        };
+        }
+
+        // Host updates room settings (Rule 3 Authenticated Guard applied)
+        async function updateOnlineSettings() {
+            if (!isOnlineMode || !isHost || !currentRoomId || !currentUser) return;
+            const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoomId);
+            await updateDoc(roomDocRef, {
+                stage: selectedStage,
+                p1Color: selectedP1Color,
+                p2Color: selectedP2Color
+            }).catch(e => console.error(e));
+        }
+
+        // Host triggers playing state (Rule 3 Authenticated Guard applied)
+        async function onlineHostStartGame() {
+            if (!isOnlineMode || !isHost || !currentRoomId || !currentUser) return;
+            const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoomId);
+            await updateDoc(roomDocRef, {
+                status: "playing"
+            }).catch(e => console.error(e));
+        }
 
         // Room State Subscription
         function subscribeToRoom(code) {
@@ -1502,28 +1675,10 @@
             });
         }
 
-        // Host updates room settings
-        async function updateOnlineSettings() {
-            if (!isOnlineMode || !isHost || !currentRoomId) return;
-            const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoomId);
-            await updateDoc(roomDocRef, {
-                stage: selectedStage,
-                p1Color: selectedP1Color,
-                p2Color: selectedP2Color
-            }).catch(e => console.error(e));
-        }
-
-        // Host triggers playing state
-        window.onlineHostStartGame = async function() {
-            if (!isOnlineMode || !isHost || !currentRoomId) return;
-            const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoomId);
-            await updateDoc(roomDocRef, {
-                status: "playing"
-            }).catch(e => console.error(e));
-        };
-
-        // Setup real-time battle sessions
+        // Setup real-time online battle session (Rule 3 Authenticated Guard applied)
         async function startOnlineBattle() {
+            if (!currentUser) return;
+
             onlineLobbyScreen.classList.add('hidden');
             isPaused = false;
             gameActive = true;
@@ -1555,7 +1710,7 @@
 
             // Sync state loops - Send local state approx. 20 times/sec (Rule 1 & Rule 3)
             localWriteInterval = setInterval(() => {
-                if (!gameActive || isPaused) return;
+                if (!gameActive || isPaused || !currentUser) return;
                 const localFighter = myPlayerNum === 1 ? p1 : p2;
                 const docId = myPlayerNum === 1 ? `${currentRoomId}_p1` : `${currentRoomId}_p2`;
                 const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'player_states', docId);
@@ -1599,7 +1754,7 @@
                 oppFighter.shield = oppData.shield;
                 oppFighter.shieldBreakTimer = oppData.shieldBreakTimer;
 
-                // 相手から発信された「自分への被弾確定イベント」を検知してローカルで被弾処理（コンボ継続防止＆同期向上）
+                // Handle synchronized opponent hits (Sync & Combo guard)
                 if (oppData.lastHitApplied && oppData.lastHitApplied.opponentId === myPlayerNum) {
                     const hit = oppData.lastHitApplied;
                     if (hit.id !== lastProcessedHitId) {
@@ -1607,7 +1762,7 @@
                         
                         const myFighter = myPlayerNum === 1 ? p1 : p2;
                         
-                        // シールドガード状況による適用切替
+                        // Shield Block Guard Sync
                         if (myFighter.isShielding) {
                             myFighter.shield -= hit.shieldDamage;
                             createParticles(myFighter.x + 15, myFighter.y + 20, '#ffffff', 8, 1);
@@ -1618,7 +1773,7 @@
                             myFighter.vx = hit.kbX;
                             myFighter.vy = hit.kbY;
 
-                            // コンボテキスト更新
+                            // Local Combo Text triggers
                             myFighter.comboCount++;
                             myFighter.comboTimer = 90;
 
@@ -1711,7 +1866,7 @@
 
             if (isOnlineMode) {
                 cleanupOnlineListeners();
-                document.getElementById('rematch-btn').classList.add('hidden'); // オンライン時はリマッチ不可にする（退出推奨）
+                document.getElementById('rematch-btn').classList.add('hidden'); // Disable rematch on online
                 document.getElementById('winner-text').textContent = winner === p1 ? "P1 WINS! (ONLINE MATCH)" : "P2 WINS! (ONLINE MATCH)";
             } else {
                 document.getElementById('rematch-btn').classList.remove('hidden');
@@ -1732,8 +1887,7 @@
             isPaused = false;
             cleanupOnlineListeners();
             if (isOnlineMode) {
-                // ホストの場合は部屋も閉じる
-                if (isHost && currentRoomId) {
+                if (isHost && currentRoomId && currentUser) {
                     const roomDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', currentRoomId);
                     deleteDoc(roomDocRef).catch(e => {});
                 }
@@ -1836,10 +1990,12 @@
             if (e.code === 'KeyW' || e.code === 'ArrowUp') {
                 localFighter.jump();
             }
-            if (e.code === 'KeyZ' || e.code === 'KeyY' || e.code === 'KeyU' || e.code === 'KeyI') {
+            // 通常攻撃: Jキー（または、右手側の Y, U, I キー）
+            if (e.code === 'KeyJ' || e.code === 'KeyY' || e.code === 'KeyU' || e.code === 'KeyI') {
                 localFighter.attack('normal');
             }
-            if (e.code === 'KeyX') {
+            // スペシャル攻撃: Lキー
+            if (e.code === 'KeyL') {
                 localFighter.attack('special');
             }
         });
@@ -1850,14 +2006,14 @@
 
             const localFighter = (isOnlineMode && myPlayerNum === 2) ? p2 : p1;
 
-            // Shield key handler
+            // Shield key handler (Sキーまたは↓キー)
             if ((keys['KeyS'] || keys['ArrowDown']) && localFighter.shieldBreakTimer === 0 && !localFighter.isAttacking) {
                 localFighter.isShielding = true;
             } else {
                 localFighter.isShielding = false;
             }
 
-            if (localFighter.isShielding) return;
+            if (localFighter.isShielding || localFighter.isLedgeHanging) return;
 
             // Move Left/Right
             if (keys['KeyA'] || keys['ArrowLeft']) {
@@ -1907,13 +2063,12 @@
 
             // 2. Fighters Update & Draw
             [p1, p2].forEach(f => {
-                // オンライン対戦中、相手キャラクターの動作は物理演算ではなく、Firestoreから送られてくる座標へ滑らかに線形補間 (Lerp) します。
+                // Online Lerp sync
                 if (isOnlineMode) {
                     const isRemoteOpponent = (myPlayerNum === 1 && f === p2) || (myPlayerNum === 2 && f === p1);
                     if (isRemoteOpponent && f.targetX !== undefined) {
                         f.x += (f.targetX - f.x) * 0.4;
                         f.y += (f.targetY - f.y) * 0.4;
-                        // パーティクルや残像のために一時的にvy, vxを利用
                         f.vx = f.vx * 0.8;
                         f.vy = f.vy * 0.8;
                     } else {
@@ -1982,6 +2137,21 @@
 
             animationId = requestAnimationFrame(gameLoop);
         }
+
+        // Global function bindings for HTML elements
+        window.startGame = startGame;
+        window.togglePause = togglePause;
+        window.resetTraining = resetTraining;
+        window.backToMenu = backToMenu;
+        window.selectMode = selectMode;
+        window.selectCpuDifficulty = selectCpuDifficulty;
+        window.selectStage = selectStage;
+        window.openOnlineLobby = openOnlineLobby;
+        window.backToMainMenuFromLobby = backToMainMenuFromLobby;
+        window.hostCreateRoom = hostCreateRoom;
+        window.guestJoinRoom = guestJoinRoom;
+        window.copyRoomCode = copyRoomCode;
+        window.onlineHostStartGame = onlineHostStartGame;
 
         // On window load
         window.onload = () => {
